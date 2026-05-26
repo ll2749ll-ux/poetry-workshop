@@ -1,0 +1,1277 @@
+<!DOCTYPE html>
+<!-- saved from url=(0102)file:///C:/Users/user/Downloads/%EC%8B%9C%EC%B0%BD%EC%9E%91%EC%9B%8C%ED%81%AC%EC%88%8D_Firebase_1.html -->
+<html lang="ko"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>시 창작 워크숍</title>
+<link href="./index_files/css2" rel="stylesheet">
+<script src="./index_files/index.umd.js.다운로드"></script>
+<script src="./index_files/FileSaver.min.js.다운로드"></script>
+<!-- Firebase SDK -->
+<script type="module">
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import {
+  getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
+  collection, getDocs, onSnapshot, serverTimestamp
+} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+
+/* ════════════════════════════════════════════════════════════════════════
+   ★ 여기에 Firebase 설정값을 붙여넣으세요
+   Firebase Console → 프로젝트 설정 → 내 앱 → SDK 설정 및 구성
+════════════════════════════════════════════════════════════════════════ */
+const firebaseConfig = {
+  apiKey:            "여기에_붙여넣기",
+  authDomain:        "여기에_붙여넣기",
+  projectId:         "여기에_붙여넣기",
+  storageBucket:     "여기에_붙여넣기",
+  messagingSenderId: "여기에_붙여넣기",
+  appId:             "여기에_붙여넣기"
+};
+/* ════════════════════════════════════════════════════════════════════════ */
+
+const app  = initializeApp(firebaseConfig);
+const db   = getFirestore(app);
+
+/* ── Firestore 경로 ──────────────────────────────────────────────────── */
+const STUDENTS_COL = 'students';
+const CONFIG_DOC   = 'config/settings';
+const studentRef   = (sno, name) => doc(db, STUDENTS_COL, `${sno}__${name}`);
+const configRef    = () => doc(db, 'config', 'settings');
+
+/* ── 세션 (로그인 상태만 로컬에 보관) ─────────────────────────────────── */
+const SESSION_KEY  = 'pw_fb_session';
+const ADMIN_PWD    = 'solcom1007!!';
+
+/* ── 전역 상태 ──────────────────────────────────────────────────────── */
+let currentWork  = null;
+let openSteps    = new Set([1]);
+let adminTab     = 'students';
+let adminClass   = 'all';
+let _unsubAdmin  = null;   // 관리자 실시간 리스너 해제 함수
+
+/* ═══════════════════════════════════════════════════════════════════════
+   UTIL
+═══════════════════════════════════════════════════════════════════════ */
+const $ = (s,r)=>(r||document).querySelector(s);
+const $$ = (s,r)=>[...(r||document).querySelectorAll(s)];
+const esc = s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = ts=>{
+  if(!ts) return '—';
+  const d = ts.toDate ? ts.toDate() : new Date(ts);
+  return `${d.getFullYear()}.${String(d.getMonth()+1).padStart(2,'0')}.${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+};
+
+function toast(msg, type=''){
+  const el=$('#toast'); el.textContent=msg;
+  el.className='toast show '+(type||'');
+  setTimeout(()=>el.classList.remove('show'),2800);
+}
+function showLoading(msg='불러오는 중...'){
+  $('#app').innerHTML=`<div class="loading-wrap"><div class="loading-spin"></div><div class="loading-msg">${esc(msg)}</div></div>`;
+}
+
+/* ── 세션 ─────────────────────────────────────────────────────────────── */
+function getSession(){ try{ return JSON.parse(localStorage.getItem(SESSION_KEY)||'null') }catch(e){ return null } }
+function setSession(s){ localStorage.setItem(SESSION_KEY,JSON.stringify(s)) }
+function clearSession(){ localStorage.removeItem(SESSION_KEY) }
+
+/* ── 데이터 구조 ──────────────────────────────────────────────────────── */
+function emptyMotif(){ return {sentence:'',memo:'',photo:null,audio:null,audioType:''} }
+function emptyWork(){ return {
+  motifs:[emptyMotif(),emptyMotif()],
+  selectedMotif:-1,
+  abstractTheme:'', themeMood:'',
+  senses:{sight:'',sound:'',touch:'',smell:'',taste:'',synesthesia:''},
+  rhythmTools:[], rhythmPlan:'',
+  poemTitle:'', poemBody:'', creatorNote:''
+}}
+function mergeWork(w){
+  const e=emptyWork();
+  const m={...e,...(w||{})};
+  m.motifs=((w&&w.motifs)||[]).map(x=>({...emptyMotif(),...x}));
+  if(!m.motifs.length) m.motifs=[emptyMotif(),emptyMotif()];
+  m.senses={...e.senses,...((w&&w.senses)||{})};
+  m.rhythmTools=(w&&w.rhythmTools)||[];
+  return m;
+}
+function calcProg(w){
+  if(!w) return 0; let d=0;
+  if((w.motifs||[]).some(m=>m.sentence&&m.sentence.trim())) d++;
+  if(w.abstractTheme&&w.abstractTheme.trim()) d++;
+  if(Object.values(w.senses||{}).filter(v=>v&&v.trim()).length>=2) d++;
+  if((w.rhythmTools||[]).length>0||(w.rhythmPlan&&w.rhythmPlan.trim())) d++;
+  if(w.poemBody&&w.poemBody.trim().length>20) d++;
+  if(w.creatorNote&&w.creatorNote.trim()) d++;
+  return Math.round(d/6*100);
+}
+
+/* ── Firestore CRUD ───────────────────────────────────────────────────── */
+async function fsGetStudent(sno,name){
+  const snap=await getDoc(studentRef(sno,name));
+  return snap.exists()?{id:snap.id,...snap.data()}:null;
+}
+async function fsUpsertStudent(sno,name,payload){
+  const ref=studentRef(sno,name);
+  const snap=await getDoc(ref);
+  if(snap.exists()){
+    await updateDoc(ref,{...payload,updatedAt:serverTimestamp()});
+  } else {
+    await setDoc(ref,{sno,name,...payload,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});
+  }
+}
+async function fsDeleteStudent(sno,name){
+  await deleteDoc(studentRef(sno,name));
+}
+async function fsGetAllStudents(){
+  const snap=await getDocs(collection(db,STUDENTS_COL));
+  return snap.docs.map(d=>({id:d.id,...d.data()}))
+    .sort((a,b)=>{
+      const cc=(a.className||'').localeCompare(b.className||'');
+      if(cc!==0) return cc;
+      return String(a.sno||'').localeCompare(String(b.sno||''));
+    });
+}
+function fsListenStudents(callback){
+  return onSnapshot(collection(db,STUDENTS_COL), snap=>{
+    const students=snap.docs.map(d=>({id:d.id,...d.data()}))
+      .sort((a,b)=>{
+        const cc=(a.className||'').localeCompare(b.className||'');
+        if(cc!==0) return cc;
+        return String(a.sno||'').localeCompare(String(b.sno||''));
+      });
+    callback(students);
+  });
+}
+async function fsGetConfig(){
+  const snap=await getDoc(configRef());
+  return snap.exists()?snap.data():{submissionOpen:true};
+}
+async function fsSetConfig(payload){
+  await setDoc(configRef(),payload,{merge:true});
+}
+function fsListenConfig(callback){
+  return onSnapshot(configRef(), snap=>{
+    callback(snap.exists()?snap.data():{submissionOpen:true});
+  });
+}
+
+/* ── 제출 상태 캐시 (실시간 리스너로 갱신) ──────────────────────────── */
+let _subOpen = true;
+let _configUnsub = null;
+function startConfigListener(){
+  if(_configUnsub) return;
+  _configUnsub = fsListenConfig(cfg=>{ _subOpen=cfg.submissionOpen!==false; });
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   MEDIA
+═══════════════════════════════════════════════════════════════════════ */
+const Media={
+  compressImage(file,maxW=700,q=0.72){
+    return new Promise(resolve=>{
+      const reader=new FileReader();
+      reader.onload=e=>{
+        const img=new Image();
+        img.onload=()=>{
+          const ratio=Math.min(maxW/img.width,1);
+          const c=document.createElement('canvas');
+          c.width=img.width*ratio; c.height=img.height*ratio;
+          c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+          resolve(c.toDataURL('image/jpeg',q));
+        };
+        img.src=e.target.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  },
+  readAudio(file){
+    return new Promise((resolve,reject)=>{
+      if(file.size>4*1024*1024){ reject(new Error('4MB 이하 파일만 첨부 가능해요.')); return; }
+      const reader=new FileReader();
+      reader.onload=e=>resolve({data:e.target.result,type:file.type});
+      reader.readAsDataURL(file);
+    });
+  },
+  _recorder:null,_chunks:[],_motifIdx:-1,_stream:null,
+  async startRecording(idx){
+    if(this._recorder&&this._recorder.state==='recording'){ this._recorder.stop(); return; }
+    try{
+      this._stream=await navigator.mediaDevices.getUserMedia({audio:true});
+      this._chunks=[]; this._motifIdx=idx;
+      const mimeType=
+        MediaRecorder.isTypeSupported('audio/webm;codecs=opus')?'audio/webm;codecs=opus':
+        MediaRecorder.isTypeSupported('audio/webm')?'audio/webm':
+        MediaRecorder.isTypeSupported('audio/mp4')?'audio/mp4':'';
+      this._recorder=new MediaRecorder(this._stream,mimeType?{mimeType}:{});
+      this._recorder.ondataavailable=e=>{ if(e.data.size>0) this._chunks.push(e.data) };
+      this._recorder.onstop=()=>{
+        const usedType=this._recorder.mimeType||'audio/webm';
+        const blob=new Blob(this._chunks,{type:usedType});
+        const reader=new FileReader();
+        reader.onload=ev=>onAudioRecorded(this._motifIdx,ev.target.result,usedType);
+        reader.readAsDataURL(blob);
+        if(this._stream) this._stream.getTracks().forEach(t=>t.stop());
+      };
+      this._recorder.start(); return true;
+    } catch(err){ toast('마이크 접근 권한이 필요해요.','err'); return false; }
+  },
+  stopRecording(){ if(this._recorder&&this._recorder.state==='recording') this._recorder.stop(); },
+  isRecording(){ return this._recorder&&this._recorder.state==='recording'; }
+};
+
+/* ═══════════════════════════════════════════════════════════════════════
+   ROUTER
+═══════════════════════════════════════════════════════════════════════ */
+async function render(){
+  startConfigListener();
+  const s=getSession();
+  renderHd(s);
+  if(!s){ renderLogin(); return; }
+  if(s.role==='admin'){ renderAdmin(); return; }
+  // 학생: 수업 종료 체크 (Firestore 실시간)
+  const cfg=await fsGetConfig();
+  if(!cfg||cfg.submissionOpen===false){ clearSession(); renderLogin(); return; }
+  renderStudent(s);
+}
+
+function logout(){
+  if(Media.isRecording()) Media.stopRecording();
+  if(_unsubAdmin){ _unsubAdmin(); _unsubAdmin=null; }
+  clearSession(); openSteps=new Set([1]); currentWork=null; render();
+}
+
+function renderHd(s){
+  const r=$('#hdRight');
+  if(!s){ r.innerHTML=''; return; }
+  if(s.role==='admin'){
+    r.innerHTML=`<span class="ital" style="color:var(--red)">admin</span><span>관리자</span><button class="btn-lk" onclick="logout()">로그아웃</button>`;
+  } else {
+    const cls=s.className?`<span class="cls-tag">${esc(s.className)}</span>`:'';
+    r.innerHTML=`${cls}<span class="uname">${esc(s.sno)} ${esc(s.name)}</span><button class="btn-lk" onclick="logout()">로그아웃</button>`;
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   LOGIN
+═══════════════════════════════════════════════════════════════════════ */
+let loginMode='student';
+function renderLogin(){
+  const app=$('#app');
+  const subOpenNow=_subOpen;
+  if(loginMode==='student'){
+    app.innerHTML=`<div class="login-bg"><div class="login-card">
+      <div class="login-meta">poetry workshop · login</div>
+      <div class="login-title">시 창작 워크숍</div>
+      <div class="login-sub">학번과 이름을 입력하고 시작해요.</div>
+      ${!subOpenNow?`<div class="notice-box">🔒 현재 수업이 종료되어 있어요</div>`:''}
+      <div class="err" id="le"></div>
+      <div class="field"><label>학번</label><input id="lsno" type="text" placeholder="예: 20301" autocomplete="off"></div>
+      <div class="field"><label>이름</label><input id="lname" type="text" placeholder="홍길동" autocomplete="off"></div>
+      <div class="login-actions">
+        <button class="btn btn-pr" onclick="doStudentLogin()">시작하기</button>
+      </div>
+      <div class="login-toggle">관리자이신가요?<a onclick="switchLogin('admin')">관리자 로그인</a></div>
+    </div></div>`;
+    const snoEl=$('#lsno'), nameEl=$('#lname');
+    snoEl.focus();
+    snoEl.addEventListener('keydown',e=>{ if(e.key==='Enter') nameEl.focus(); });
+    nameEl.addEventListener('keydown',e=>{ if(e.key==='Enter') doStudentLogin(); });
+  } else {
+    app.innerHTML=`<div class="login-bg"><div class="login-card">
+      <div class="login-meta">poetry workshop · admin</div>
+      <div class="login-title">관리자 모드</div>
+      <div class="login-sub">교사 전용 페이지입니다.</div>
+      <div class="err" id="le"></div>
+      <div class="field"><label>비밀번호</label><input id="lpwd" type="password" placeholder="비밀번호" autocomplete="off"></div>
+      <div class="login-actions">
+        <button class="btn btn-pr" onclick="doAdminLogin()">관리자 진입</button>
+      </div>
+      <div class="login-toggle"><a onclick="switchLogin('student')">← 학생 로그인으로</a></div>
+    </div></div>`;
+    const pwdEl=$('#lpwd');
+    pwdEl.focus();
+    pwdEl.addEventListener('keydown',e=>{ if(e.key==='Enter') doAdminLogin(); });
+  }
+}
+function switchLogin(m){ loginMode=m; renderLogin(); }
+
+async function doStudentLogin(){
+  const sno=$('#lsno').value.trim(), name=$('#lname').value.trim();
+  const err=$('#le');
+  if(!sno||!name){ err.textContent='학번과 이름을 모두 입력하세요.'; err.classList.add('show'); return; }
+  // 수업 종료 체크
+  const cfg=await fsGetConfig();
+  if(!cfg||cfg.submissionOpen===false){
+    err.textContent='현재 수업이 종료되었습니다. 선생님이 수업을 열어주시면 접속할 수 있어요.';
+    err.classList.add('show'); return;
+  }
+  showLoading('확인 중...');
+  try{
+    const st=await fsGetStudent(sno,name);
+    if(!st){ renderLogin(); const e2=$('#le'); e2.textContent='등록되지 않은 학번/이름입니다. 선생님께 확인해주세요.'; e2.classList.add('show'); return; }
+    setSession({role:'student',sno,name,className:st.className||''});
+    render();
+  } catch(e){ renderLogin(); const e2=$('#le'); e2.textContent='연결 오류가 발생했어요. 잠시 후 다시 시도해주세요.'; e2.classList.add('show'); }
+}
+async function doAdminLogin(){
+  const pwd=$('#lpwd').value, err=$('#le');
+  if(pwd!==ADMIN_PWD){ err.textContent='비밀번호가 올바르지 않습니다.'; err.classList.add('show'); return; }
+  setSession({role:'admin'}); render();
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   STUDENT VIEW
+═══════════════════════════════════════════════════════════════════════ */
+async function renderStudent(session){
+  const cfg=await fsGetConfig();
+  if(!cfg||cfg.submissionOpen===false){ clearSession(); render(); return; }
+  showLoading('작업을 불러오는 중...');
+  try{
+    const st=await fsGetStudent(session.sno,session.name);
+    const work=mergeWork(st&&st.work);
+    currentWork=work;
+    const isSubm=st&&st.status==='submitted';
+    const subOpen=cfg.submissionOpen!==false;
+    const prog=calcProg(work);
+    const app=$('#app');
+    app.innerHTML=`<div class="wrap narrow">
+      <div class="ph">
+        <div class="sl"><span class="d"></span>모티프에서 한 편의 시까지</div>
+        <h1>나만의 <span class="ac">한 편</span>을 향해</h1>
+        <p>관찰한 모티프에서 출발해 한 편의 시로 완성합니다.<br><b>임시저장</b>하면 다음 시간에도 이어서 작업할 수 있어요.</p>
+      </div>
+      <div class="prog-bar-wrap">
+        <div class="prog-num"><span>${prog}</span>%</div>
+        <div style="flex:1">
+          <div class="prog-track"><div class="prog-fill" style="width:${prog}%"></div></div>
+          <div class="prog-info" style="margin-top:7px">마지막 저장: <b>${st&&st.lastSavedAt?fmt(st.lastSavedAt):'아직 저장 안 함'}</b>${isSubm?' · <span style="color:var(--sage);font-weight:700">✓ 제출 완료</span>':''}</div>
+        </div>
+      </div>
+      ${isSubm?`<div class="submit-open"><div class="st">제출 완료 ✓</div><div class="sd">${fmt(st.submittedAt)}에 제출되었습니다.<br>${subOpen?'제출 기간 중에는 다시 수정·재제출이 가능해요.':'현재 제출이 마감되어 수정할 수 없습니다.'}</div></div>`
+        :(!subOpen?'<div class="submit-locked">🔒 현재 제출이 마감되었습니다.</div>':'')}
+      <div id="steps"></div>
+      <div class="action-bar">
+        <div class="ai"><b>${esc(session.sno)} ${esc(session.name)}</b> · 모든 항목을 다 채우지 않아도 제출할 수 있어요.</div>
+        <button class="btn btn-sc" onclick="saveWork()">💾 임시저장</button>
+        <button class="btn btn-sage" onclick="submitWork()" ${(!subOpen&&!isSubm)?'disabled':''}>
+          ${isSubm?'다시 제출하기':'✓ 최종 제출'}
+        </button>
+      </div>
+    </div>`;
+    renderAllSteps(work);
+  } catch(e){ console.error(e); toast('불러오기 실패. 새로고침해주세요.','err'); }
+}
+
+/* ─── STEP RENDER ─────────────────────────────────────────────────────── */
+function renderAllSteps(work){
+  $('#steps').innerHTML=[
+    renderStep1(work), renderStep2(work), renderStep3(work),
+    renderStep4(work), renderStep5(work), renderStep6(work)
+  ].join('');
+  attachStepListeners(work);
+}
+function stepWrap(num,title,sub,tag,body){
+  const open=openSteps.has(num);
+  const cls=tag==='done'?'done':tag==='ing'?'ing':'';
+  return `<div class="step-wrap ${cls}" id="sw${num}">
+    <div class="step-hd${open?' open':''}" data-step="${num}">
+      <div class="step-num">${['i','ii','iii','iv','v','vi'][num-1]}</div>
+      <div class="step-tw"><div class="step-title">${title}</div><div class="step-sub">${sub}</div></div>
+      <div class="step-right">
+        <span class="step-tag ${tag}">${tag==='done'?'완료':tag==='ing'?'작성 중':'시작 전'}</span>
+        <span class="step-chev">⌃</span>
+      </div>
+    </div>
+    <div class="step-body${open?' open':''}"><div class="step-inner">${body}</div></div>
+  </div>`;
+}
+
+function renderStep1(w){
+  const has=(w.motifs||[]).some(m=>m.sentence&&m.sentence.trim());
+  const all=(w.motifs||[]).every(m=>m.sentence&&m.sentence.trim())&&(w.motifs||[]).length>0;
+  const tag=all?'done':(has?'ing':'todo');
+  const cards=(w.motifs||[]).map((m,i)=>renderMotifCard(m,i)).join('');
+  const body=`<div class="guide"><span class="glbl">2차시 · 모티프 채집</span>
+    관찰한 장면을 <b>한 문장으로</b> 적고, <b>확장 메모(단어 2–3개)</b>를 남겨보세요. 사진·음성도 첨부할 수 있어요.</div>
+    <div id="motifList">${cards}</div>
+    <button class="motif-add" onclick="addMotif()">+ 모티프 한 줄 더 추가</button>`;
+  return stepWrap(1,'모티프 채집','관찰 문장 + 확장 메모 + 사진/음성 첨부',tag,body);
+}
+function renderMotifCard(m,i){
+  const colors=['var(--red)','var(--plum)','var(--sage)','var(--gold)'];
+  const color=colors[i%colors.length];
+  const photoHtml=m.photo?`<div class="motif-photo-prev"><img src="${m.photo}" alt="첨부 사진"><button class="prev-del" onclick="removePhoto(${i})">×</button></div>`:'';
+  const audioHtml=m.audio?`<div class="motif-audio-prev"><audio controls src="${m.audio}" style="flex:1;min-width:0"></audio><button class="audio-del" onclick="removeAudio(${i})">×</button></div>`:'';
+  return `<div class="motif-card" id="mc${i}">
+    <div class="motif-header">
+      <div class="motif-num" style="color:${color}">${i+1}</div>
+      <button class="motif-del" onclick="removeMotif(${i})">×</button>
+    </div>
+    <div class="motif-fields">
+      <div><label class="f-label">관찰한 장면 (한 문장 — 감정어 금지)</label>
+        <textarea class="f-ta" data-motif="${i}" data-mf="sentence" rows="2" placeholder="예: &quot;복도 소화전이 빨간 채로 먼지를 뒤집어쓰고 있다.&quot;">${esc(m.sentence)}</textarea></div>
+      <div><label class="f-label">확장 메모 (단어 2–3개)</label>
+        <input class="f-input" type="text" data-motif="${i}" data-mf="memo" placeholder="예: 준비된 것 / 쓰이지 않는 것 / 오래된 긴장" value="${esc(m.memo)}"></div>
+    </div>
+    <div class="motif-media">
+      <button class="motif-attach-btn" onclick="openPhotoCapture(${i})">📷 사진 촬영</button>
+      <button class="motif-attach-btn" onclick="openPhotoFile(${i})">🖼 사진 파일</button>
+      <button class="motif-attach-btn${Media.isRecording()&&Media._motifIdx===i?' rec-active':''}" id="recBtn${i}" onclick="toggleRecord(${i})">
+        ${Media.isRecording()&&Media._motifIdx===i?'⏹ 녹음 중지':'🎤 음성 녹음'}</button>
+      <button class="motif-attach-btn" onclick="openAudioFile(${i})">🔊 음성 파일</button>
+    </div>
+    ${(m.photo||m.audio)?`<div class="motif-previews">${photoHtml}${audioHtml}</div>`:''}
+  </div>`;
+}
+
+function renderStep2(w){
+  const tag=(w.abstractTheme&&w.abstractTheme.trim())?(w.themeMood&&w.themeMood.trim()?'done':'ing'):'todo';
+  const body=`<div class="guide"><span class="glbl">수행평가 · 추상적 관념 선정</span>
+    모티프에서 출발해 표현하고 싶은 <b>추상적 관념(주제)</b>을 한 단어로, 그 관념의 <b>정서</b>를 한두 줄로 적습니다.</div>
+    <div class="fgrid2">
+      <div><label class="f-label">표현할 관념 (한 단어)</label>
+        <input class="f-input" data-field="abstractTheme" placeholder="예: 그리움 / 불안 / 자유" value="${esc(w.abstractTheme)}"></div>
+      <div><label class="f-label">그 관념의 정서 (한두 줄)</label>
+        <input class="f-input" data-field="themeMood" placeholder="닿을 듯 닿지 않는 거리감" value="${esc(w.themeMood)}"></div>
+    </div>`;
+  return stepWrap(2,'추상적 관념 선정','시로 표현할 주제와 정서 정하기',tag,body);
+}
+function renderStep3(w){
+  const senses=w.senses||{};
+  const filled=Object.values(senses).filter(v=>v&&v.trim()).length;
+  const tag=filled>=4?'done':(filled>=1?'ing':'todo');
+  const rows=[
+    {key:'sight',name:'시각',ex:'색·형태·빛·움직임',clr:'var(--red)'},
+    {key:'sound',name:'청각',ex:'소리·고요·리듬',clr:'var(--gold)'},
+    {key:'touch',name:'촉각',ex:'온도·결·무게',clr:'var(--sage)'},
+    {key:'smell',name:'후각',ex:'냄새·공기의 질감',clr:'var(--plum)'},
+    {key:'taste',name:'미각',ex:'맛·여운·쓴맛',clr:'var(--pink)'},
+    {key:'synesthesia',name:'공감각',ex:'감각이 서로 섞임',clr:'var(--ink2)'},
+  ].map(r=>`<div class="sense-row">
+    <div class="sense-lbl" style="--clr:${r.clr}"><div class="sn">${r.name}</div><div class="sh">${r.ex}</div></div>
+    <textarea class="f-ta" data-sense="${r.key}" rows="2" placeholder="이 감각으로 표현하면…">${esc(senses[r.key]||'')}</textarea>
+  </div>`).join('');
+  const body=`<div class="guide"><span class="glbl">수행평가 · 감각 설계도</span>
+    앞서 고른 관념(<b>${esc(w.abstractTheme||'아직 선정 안 됨')}</b>)을 오감+공감각으로 변환해보세요.</div>${rows}`;
+  return stepWrap(3,'감각 설계도','추상적 관념을 오감·공감각으로 변환',tag,body);
+}
+function renderStep4(w){
+  const tools=w.rhythmTools||[];
+  const filled=tools.length>0||(w.rhythmPlan&&w.rhythmPlan.trim());
+  const tag=tools.length>=2&&w.rhythmPlan?'done':(filled?'ing':'todo');
+  const opts=[
+    ['repeat','시어의 반복','같은 단어/구절을 반복해 강조'],
+    ['variation','반복 속 변주','비슷한 구조를 살짝 변형해 리듬'],
+    ['onomatope','음성 상징어','의성어·의태어로 소리의 질감'],
+    ['line-length','시행 길이 변화','짧은 행과 긴 행을 교차'],
+    ['enjambment','행간 걸침','문장을 다음 행으로 넘겨 긴장'],
+    ['rhyme','같은 음운 반복','같은 받침/모음으로 울림'],
+    ['pause','여백·쉼표','의도적인 멈춤으로 강조·여운'],
+    ['refrain','후렴(주제구)','특정 구절을 연마다 반복'],
+  ].map(([v,l,d])=>`<label class="rh-item">
+    <input type="checkbox" data-rhythm="${v}" ${tools.includes(v)?'checked':''}><div><div class="rt">${l}</div><div class="rd">${d}</div></div></label>`).join('');
+  const body=`<div class="guide"><span class="glbl">수행평가 · 운율 설계</span>활용할 <b>운율 요소</b>를 골라보세요.</div>
+    <div class="rhythm-grid">${opts}</div>
+    <div style="margin-top:16px"><label class="f-label">운율 설계 메모</label>
+    <textarea class="f-ta" data-field="rhythmPlan" rows="2" placeholder="예: '바람'을 1·3·5행에 반복 / 마지막 행은 짧게 끊어 여운">${esc(w.rhythmPlan)}</textarea></div>`;
+  return stepWrap(4,'운율 설계','시의 음악성을 만드는 장치 고르기',tag,body);
+}
+function renderStep5(w){
+  const hasBody=w.poemBody&&w.poemBody.trim().length>20;
+  const tag=hasBody?'done':(w.poemBody||w.poemTitle?'ing':'todo');
+  const lines=(w.poemBody||'').split('\n').filter(l=>l.trim()).length;
+  const body=`<div class="guide"><span class="glbl">수행평가 · 시 창작</span>설계한 <b>감각+운율</b>을 결합해 한 편의 시를 완성해요. (10행 내외)</div>
+    <div style="margin-bottom:14px"><label class="f-label">시의 제목</label>
+    <input class="f-input" data-field="poemTitle" placeholder="제목 (선택)" value="${esc(w.poemTitle)}"></div>
+    <div><label class="f-label">시 본문</label>
+    <div class="poem-box">
+      <textarea data-field="poemBody" placeholder="여기에 시를 써보세요.">${esc(w.poemBody)}</textarea>
+      <div class="poem-meta" id="poemMeta">${lines}행 · ${(w.poemBody||'').length}자</div>
+    </div>
+    <div class="f-help">권장 분량: 10행 내외 (자유)</div></div>`;
+  return stepWrap(5,'시 창작','설계한 감각과 운율로 한 편의 시 쓰기',tag,body);
+}
+function renderStep6(w){
+  const tag=w.creatorNote&&w.creatorNote.trim()?'done':'todo';
+  const body=`<div class="guide"><span class="glbl">필수 · 창작 의도</span>이 시를 통해 <b>무엇을 전하고 싶었는지</b>, 어떤 효과를 의도했는지 적어주세요. <b style="color:var(--red)">필수 항목</b>입니다.</div>
+    <label class="f-label">창작 의도 <span style="color:var(--red)">*필수</span></label>
+    <textarea class="f-ta" data-field="creatorNote" rows="3" placeholder="이 시를 통해 전하고 싶었던 것, 의도한 효과 등">${esc(w.creatorNote)}</textarea>`;
+  return stepWrap(6,'창작 의도','창작 의도 — 필수 항목',tag,body);
+}
+
+/* ─── INPUT LISTENERS ─────────────────────────────────────────────────── */
+function attachStepListeners(work){
+  $$('.step-hd').forEach(h=>{
+    h.addEventListener('click',()=>{
+      const n=Number(h.dataset.step);
+      openSteps.has(n)?openSteps.delete(n):openSteps.add(n);
+      h.classList.toggle('open');
+      h.nextElementSibling.classList.toggle('open');
+    });
+  });
+  work.motifs.forEach((_,i)=>attachMotifEvents(i));
+  $$('[data-sense]').forEach(el=>{ el.addEventListener('input',()=>{ currentWork.senses[el.dataset.sense]=el.value; }); });
+  $$('[data-field]').forEach(el=>{
+    el.addEventListener('input',()=>{
+      currentWork[el.dataset.field]=el.value;
+      if(el.dataset.field==='poemBody'){
+        const lines=el.value.split('\n').filter(l=>l.trim()).length;
+        const meta=$('#poemMeta'); if(meta) meta.textContent=`${lines}행 · ${el.value.length}자`;
+      }
+    });
+  });
+  $$('[data-rhythm]').forEach(el=>{
+    el.addEventListener('change',()=>{
+      const v=el.dataset.rhythm;
+      if(el.checked){ if(!currentWork.rhythmTools.includes(v)) currentWork.rhythmTools.push(v); }
+      else { currentWork.rhythmTools=currentWork.rhythmTools.filter(x=>x!==v); }
+    });
+  });
+}
+function attachMotifEvents(idx){
+  const card=$(`#mc${idx}`); if(!card) return;
+  $$('[data-motif]',card).forEach(el=>{
+    el.addEventListener('input',()=>{ if(currentWork.motifs[idx]) currentWork.motifs[idx][el.dataset.mf]=el.value; });
+  });
+}
+
+/* ─── PHOTO / AUDIO ───────────────────────────────────────────────────── */
+function openPhotoCapture(idx){
+  const inp=$('#photoInput'); inp.onchange=null;
+  inp.onchange=async()=>{ if(!inp.files[0]) return; currentWork.motifs[idx].photo=await Media.compressImage(inp.files[0]); inp.value=''; refreshMotifCard(idx); };
+  inp.click();
+}
+function openPhotoFile(idx){
+  const inp=$('#photoFileInput'); inp.onchange=null;
+  inp.onchange=async()=>{ if(!inp.files[0]) return; currentWork.motifs[idx].photo=await Media.compressImage(inp.files[0]); inp.value=''; refreshMotifCard(idx); };
+  inp.click();
+}
+function openAudioFile(idx){
+  const inp=$('#audioFileInput'); inp.onchange=null;
+  inp.onchange=async()=>{
+    if(!inp.files[0]) return;
+    try{ const res=await Media.readAudio(inp.files[0]); currentWork.motifs[idx].audio=res.data; currentWork.motifs[idx].audioType=res.type; inp.value=''; refreshMotifCard(idx); }
+    catch(e){ toast(e.message,'err'); }
+  };
+  inp.click();
+}
+async function toggleRecord(idx){
+  if(Media.isRecording()&&Media._motifIdx===idx){ Media.stopRecording(); }
+  else { const ok=await Media.startRecording(idx); if(ok){ const btn=$(`#recBtn${idx}`); if(btn){btn.textContent='⏹ 녹음 중지';btn.classList.add('rec-active');} } }
+}
+function onAudioRecorded(idx,data,type){
+  if(!currentWork||idx<0||idx>=currentWork.motifs.length) return;
+  currentWork.motifs[idx].audio=data; currentWork.motifs[idx].audioType=type; refreshMotifCard(idx);
+}
+function removePhoto(idx){ currentWork.motifs[idx].photo=null; refreshMotifCard(idx); }
+function removeAudio(idx){ currentWork.motifs[idx].audio=null; currentWork.motifs[idx].audioType=''; refreshMotifCard(idx); }
+function refreshMotifCard(idx){
+  const card=$(`#mc${idx}`); if(!card) return;
+  const tmp=document.createElement('div'); tmp.innerHTML=renderMotifCard(currentWork.motifs[idx],idx);
+  card.replaceWith(tmp.firstElementChild); attachMotifEvents(idx);
+}
+function addMotif(){
+  if(!currentWork) return;
+  currentWork.motifs.push(emptyMotif());
+  const session=getSession(); renderStudent(session); openSteps.add(1);
+}
+function removeMotif(idx){
+  if(!currentWork) return;
+  if(currentWork.motifs.length<=1){ toast('최소 한 개는 남겨주세요.','err'); return; }
+  currentWork.motifs.splice(idx,1);
+  const session=getSession(); renderStudent(session); openSteps.add(1);
+}
+
+/* ─── SAVE / SUBMIT ───────────────────────────────────────────────────── */
+async function saveWork(){
+  const s=getSession(); if(!s||s.role!=='student'||!currentWork) return;
+  try{
+    const ex=await fsGetStudent(s.sno,s.name);
+    await fsUpsertStudent(s.sno,s.name,{
+      work:currentWork,
+      status:(ex&&ex.status==='submitted')?'submitted':'draft',
+      submittedAt:(ex&&ex.submittedAt)||null,
+      lastSavedAt:serverTimestamp(),
+      className:s.className||(ex&&ex.className)||'',
+    });
+    toast('임시저장 완료 · 다음 시간에 이어서 작업할 수 있어요','ok');
+    renderStudent(s);
+  } catch(e){ toast('저장 실패. 네트워크를 확인해주세요.','err'); }
+}
+async function submitWork(){
+  const s=getSession(); if(!s) return;
+  const cfg=await fsGetConfig();
+  if(!cfg||cfg.submissionOpen===false){ toast('현재 제출이 마감되었습니다.','err'); return; }
+  if(!currentWork){ toast('작업 내용을 불러오는 중입니다. 잠시 후 다시 시도해주세요.','err'); return; }
+  if(!currentWork.creatorNote||!currentWork.creatorNote.trim()){
+    toast('창작 의도를 작성해주세요. 필수 항목이에요.','err');
+    openSteps.add(6);
+    const sw6=$('#sw6');
+    if(sw6){ sw6.querySelector('.step-hd').classList.add('open'); sw6.querySelector('.step-body').classList.add('open'); sw6.scrollIntoView({behavior:'smooth',block:'center'}); }
+    return;
+  }
+  if(!confirm('최종 제출하시겠어요?\n\n모든 항목을 다 채우지 않아도 제출할 수 있어요.\n제출 기간 동안에는 다시 수정·재제출이 가능합니다.')) return;
+  try{
+    const ex=await fsGetStudent(s.sno,s.name);
+    await fsUpsertStudent(s.sno,s.name,{
+      work:currentWork, status:'submitted',
+      submittedAt:serverTimestamp(), lastSavedAt:serverTimestamp(),
+      className:s.className||(ex&&ex.className)||'',
+    });
+    toast('제출 완료! 수고 많았어요 🌸','ok');
+    renderStudent(s);
+  } catch(e){ toast('제출 실패. 네트워크를 확인해주세요.','err'); }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   ADMIN VIEW
+═══════════════════════════════════════════════════════════════════════ */
+function renderAdmin(){
+  const app=$('#app');
+  app.innerHTML=`<div class="wrap">
+    <div class="ph">
+      <div class="sl"><span class="d"></span>관리자 모드 · admin</div>
+      <h1>시 창작 워크숍 <span class="ac">관리</span></h1>
+      <p>학생 현황이 실시간으로 업데이트됩니다.</p>
+    </div>
+    <div id="adminStats"></div>
+    <div id="subCtrl"></div>
+    <div class="adm-tabs">
+      <button class="adm-tab ${adminTab==='students'?'active':''}" onclick="switchAdmTab('students')">학생 명단 · 결과</button>
+      <button class="adm-tab ${adminTab==='register'?'active':''}" onclick="switchAdmTab('register')">학생 등록</button>
+      <button class="adm-tab ${adminTab==='settings'?'active':''}" onclick="switchAdmTab('settings')">설정</button>
+    </div>
+    <div id="admPanelStudents" class="adm-panel ${adminTab==='students'?'active':''}">
+      <div id="classTabs"></div>
+      <div id="studentTable"><div class="loading-wrap"><div class="loading-spin"></div><div class="loading-msg">학생 목록 불러오는 중...</div></div></div>
+    </div>
+    <div id="admPanelRegister" class="adm-panel ${adminTab==='register'?'active':''}">
+      ${renderRegPanel()}
+    </div>
+    <div id="admPanelSettings" class="adm-panel ${adminTab==='settings'?'active':''}">
+      ${renderSettingsPanel()}
+    </div>
+  </div>`;
+
+  // 실시간 학생 리스트 구독
+  if(_unsubAdmin) _unsubAdmin();
+  _unsubAdmin=fsListenStudents(students=>{ updateAdminTable(students); });
+
+  // 실시간 config 구독 → 통계/토글 갱신
+  fsGetConfig().then(cfg=>{ updateSubCtrl(cfg); updateAdminStats([]); });
+  fsListenConfig(cfg=>{ _subOpen=cfg.submissionOpen!==false; updateSubCtrl(cfg); });
+}
+
+function updateAdminStats(students){
+  const filtered=adminClass==='all'?students:students.filter(s=>(s.className||'미지정')===adminClass);
+  const total=filtered.length, submitted=filtered.filter(s=>s.status==='submitted').length, drafted=filtered.filter(s=>s.status==='draft').length;
+  const el=$('#adminStats'); if(!el) return;
+  el.innerHTML=`<div class="stats-g">
+    <div class="stat-c"><div class="sv">${students.length}</div><div class="sl">전체 학생</div></div>
+    <div class="stat-c sage"><div class="sv">${submitted}<span style="font-size:20px;color:var(--muted)">/${total}</span></div><div class="sl">제출 완료${adminClass!=='all'?' (이 반)':''}</div></div>
+    <div class="stat-c gold"><div class="sv">${drafted}</div><div class="sl">작성 중</div></div>
+    <div class="stat-c ${_subOpen?'sage':'red'}"><div class="sv">${_subOpen?'진행중':'종료됨'}</div><div class="sl">수업 상태</div></div>
+  </div>`;
+}
+
+function updateSubCtrl(cfg){
+  const subOpen=cfg.submissionOpen!==false;
+  const el=$('#subCtrl'); if(!el) return;
+  el.innerHTML=`<div class="sub-ctrl">
+    <div><div class="sct">수업 열기 / 종료</div><div class="scs">종료 시 학생 로그인 차단 + 제출 불가 · 관리자는 항상 접속 가능</div></div>
+    <div class="sck">
+      <span class="scst ${subOpen?'':'off'}">${subOpen?'수업 진행 중':'수업 종료됨'}</span>
+      <div class="tgl${subOpen?' on':''}" onclick="toggleSub()" role="switch"></div>
+    </div>
+  </div>`;
+}
+
+let _latestStudents=[];
+function updateAdminTable(students){
+  _latestStudents=students;
+  const classes=[...new Set(students.map(s=>s.className||'미지정').filter(Boolean))].sort();
+  const filtered=adminClass==='all'?students:students.filter(s=>(s.className||'미지정')===adminClass);
+  updateAdminStats(students);
+
+  // 반 탭
+  const ct=$('#classTabs'); if(ct){
+    const tabs=[{label:'전체',val:'all'},...classes.map(c=>({label:c,val:c}))];
+    ct.innerHTML=`<div class="cls-tabs">${tabs.map(t=>`<button class="cls-tab${adminClass===t.val?' active':''}" onclick="switchClass('${esc(t.val)}')">${esc(t.label)}</button>`).join('')}</div>`;
+  }
+
+  // 테이블
+  const tbl=$('#studentTable'); if(!tbl) return;
+  if(!filtered.length){
+    tbl.innerHTML=`<div class="adm-card" style="text-align:center;padding:52px 28px">
+      <div class="ital" style="font-size:40px;color:var(--muted);margin-bottom:12px">empty</div>
+      <h3>아직 등록된 학생이 없어요</h3>
+      <p style="color:var(--muted);font-size:13.5px;margin:10px 0 18px">'학생 등록' 탭에서 추가해주세요.</p>
+      <button class="btn btn-pr" onclick="switchAdmTab('register')">학생 등록하러 가기</button>
+    </div>`; return;
+  }
+  const rows=filtered.map(s=>{
+    const prog=calcProg(s.work||{});
+    let badge,bc;
+    if(s.status==='submitted'){badge=`제출 (${prog}%)`;bc='s';}
+    else if(s.status==='draft'){badge=`작성 중 (${prog}%)`;bc='d';}
+    else{badge='시작 전';bc='e';}
+    return `<tr>
+      <td class="col-sno">${esc(s.sno)}</td>
+      <td style="font-family:'Gowun Batang',serif">${esc(s.name)}</td>
+      <td><span class="col-cls">${esc(s.className||'미지정')}</span></td>
+      <td><span class="s-badge ${bc}">${badge}</span></td>
+      <td style="font-size:12px;color:var(--muted)">${s.submittedAt?fmt(s.submittedAt):(s.lastSavedAt?fmt(s.lastSavedAt):'—')}</td>
+      <td><div class="row-acts">
+        <button class="btn btn-ghost btn-sm" onclick="viewStudent('${esc(s.sno)}','${esc(s.name)}')">상세보기</button>
+        <button class="btn btn-ghost btn-sm" onclick="removeStudentConfirm('${esc(s.sno)}','${esc(s.name)}')">삭제</button>
+      </div></td>
+    </tr>`;
+  }).join('');
+  const subCount=filtered.filter(s=>s.status==='submitted').length;
+  tbl.innerHTML=`<div class="adm-card" style="padding:0;overflow:hidden">
+    <table class="stbl">
+      <thead><tr><th>학번</th><th>이름</th><th>반</th><th>상태</th><th>마지막 저장</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </div>
+  ${subCount>0?`<div style="margin-top:12px;text-align:right">
+    <button class="btn btn-gold btn-sm" onclick="downloadAllPrint()">📥 제출작 전체 PDF (새 탭)</button>
+  </div>`:''}`;
+}
+
+function switchClass(cls){ adminClass=cls; updateAdminTable(_latestStudents); }
+function switchAdmTab(t){
+  adminTab=t;
+  $$('.adm-tab').forEach(el=>el.classList.toggle('active',el.textContent.startsWith(t==='students'?'학생':t==='register'?'학생 등':' 설')));
+  $$('.adm-panel').forEach(el=>el.classList.remove('active'));
+  const p=$(`#admPanel${t.charAt(0).toUpperCase()+t.slice(1)}`); if(p) p.classList.add('active');
+}
+async function toggleSub(){
+  const cfg=await fsGetConfig(); const nowOpen=cfg.submissionOpen!==false;
+  await fsSetConfig({submissionOpen:!nowOpen});
+  toast(!nowOpen?'수업이 열렸어요 — 학생 로그인 가능':'수업이 종료되었어요 — 학생 로그인 차단','ok');
+}
+
+/* ─── REGISTER ────────────────────────────────────────────────────────── */
+function renderRegPanel(){
+  return `<div class="adm-card">
+    <h3>학생 한 명씩 등록</h3>
+    <div class="ah">학번, 이름, 반을 입력하고 추가합니다.</div>
+    <div class="reg-form">
+      <div class="field" style="margin:0"><label>학번</label><input id="rSno" type="text" placeholder="20301"></div>
+      <div class="field" style="margin:0"><label>이름</label><input id="rName" type="text" placeholder="홍길동"></div>
+      <div class="field" style="margin:0"><label>반 (선택)</label><input id="rCls" type="text" placeholder="1반"></div>
+      <button class="btn btn-pr" onclick="addOneStudent()" style="height:46px;align-self:end">+ 추가</button>
+    </div>
+    <div style="margin-top:16px;padding-top:16px;border-top:1px dashed var(--line)">
+      <label class="f-label">여러 명 한 번에 등록</label>
+      <textarea id="rBulk" class="bulk-area" placeholder="한 줄에 한 명씩 — '학번, 이름, 반' 형식&#10;예: 20301, 김민지, 1반&#10;    20302, 이도현, 2반"></textarea>
+      <div class="bulk-help">탭/콤마/공백으로 구분 · 반 생략 가능 · 중복은 자동 건너뜀</div>
+      <div class="bulk-acts">
+        <button class="btn btn-sage btn-sm" onclick="addBulkStudents()">일괄 등록</button>
+        <button class="btn btn-ghost btn-sm" onclick="document.getElementById('rBulk').value=''">지우기</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function addOneStudent(){
+  const sno=$('#rSno').value.trim(), name=$('#rName').value.trim(), cls=$('#rCls').value.trim();
+  if(!sno||!name){ toast('학번과 이름을 입력하세요','err'); return; }
+  try{
+    const ex=await fsGetStudent(sno,name);
+    if(ex){ toast('이미 등록된 학생입니다','err'); return; }
+    await fsUpsertStudent(sno,name,{work:emptyWork(),status:'empty',lastSavedAt:null,className:cls});
+    toast(`${sno} ${name} 등록 완료`,'ok');
+    ['#rSno','#rName','#rCls'].forEach(s=>{ const el=$(s); if(el) el.value=''; });
+  } catch(e){ toast('등록 실패. 네트워크를 확인하세요.','err'); }
+}
+
+async function addBulkStudents(){
+  const text=$('#rBulk').value.trim();
+  if(!text){ toast('명단을 입력하세요','err'); return; }
+  const lines=text.split('\n').map(l=>l.trim()).filter(l=>l);
+  let added=0, skipped=0;
+  for(const line of lines){
+    const parts=line.split(/[,\t]|\s+/).filter(p=>p);
+    if(parts.length<2){ skipped++; continue; }
+    const sno=parts[0].trim(), name=parts[1].trim(), cls=(parts[2]||'').trim();
+    if(!sno||!name){ skipped++; continue; }
+    try{
+      const ex=await fsGetStudent(sno,name);
+      if(ex){ skipped++; continue; }
+      await fsUpsertStudent(sno,name,{work:emptyWork(),status:'empty',lastSavedAt:null,className:cls});
+      added++;
+    } catch(e){ skipped++; }
+  }
+  toast(`${added}명 등록 · ${skipped}명 건너뜀`,'ok');
+  $('#rBulk').value='';
+}
+
+async function removeStudentConfirm(sno,name){
+  if(!confirm(`${sno} ${name} 학생을 삭제하시겠어요?\n작업 내용도 함께 삭제됩니다.`)) return;
+  try{ await fsDeleteStudent(sno,name); toast('삭제 완료','ok'); } catch(e){ toast('삭제 실패','err'); }
+}
+
+/* ─── SETTINGS ────────────────────────────────────────────────────────── */
+function renderSettingsPanel(){
+  return `<div class="adm-card">
+    <h3>데이터 관리</h3>
+    <div class="ah">모든 학생 데이터를 JSON으로 내려받을 수 있어요. 수업 후 주기적으로 백업해두세요.</div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">
+      <button class="btn btn-sc" onclick="exportJSON()">📦 전체 데이터 JSON 백업</button>
+    </div>
+  </div>
+  <div class="adm-card">
+    <h3 style="font-size:13.5px;color:var(--muted);font-weight:500">앱 정보</h3>
+    <p style="font-size:12.5px;color:var(--muted);line-height:1.75">
+      데이터는 <b>Firebase Firestore</b>에 실시간으로 저장됩니다.<br>
+      관리자 비밀번호 변경은 HTML 파일의 <code>ADMIN_PWD</code> 상수를 수정 후 재배포하세요.<br>
+      현재 비밀번호: <b>solcom1007!!</b>
+    </p>
+  </div>`;
+}
+
+async function exportJSON(){
+  try{
+    const students=await fsGetAllStudents();
+    const blob=new Blob([JSON.stringify(students,null,2)],{type:'application/json'});
+    const d=new Date().toISOString().slice(0,10);
+    saveAs(blob,`시창작워크숍_백업_${d}.json`);
+    toast('백업 파일 다운로드','ok');
+  } catch(e){ toast('백업 실패. 네트워크를 확인하세요.','err'); }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   STUDENT DETAIL MODAL
+═══════════════════════════════════════════════════════════════════════ */
+const RHYTHM_LABELS={repeat:'시어의 반복',variation:'반복 속 변주',onomatope:'음성 상징어','line-length':'시행 길이 변화',enjambment:'행간 걸침',rhyme:'같은 음운 반복',pause:'여백·쉼표',refrain:'후렴(주제구)'};
+
+async function viewStudent(sno,name){
+  const s=_latestStudents.find(x=>x.sno===sno&&x.name===name) || await fsGetStudent(sno,name);
+  if(!s) return;
+  const w=mergeWork(s.work||{});
+  const motifsHTML=w.motifs.filter(m=>m.sentence&&m.sentence.trim()).map((m,i)=>`
+    <div class="vs" style="border-left:3px solid var(--red)">
+      <b>${i+1}.</b> ${esc(m.sentence)}
+      ${m.memo?`<div style="margin-top:5px;font-size:12.5px;color:var(--muted)">메모: ${esc(m.memo)}</div>`:''}
+      ${m.photo?`<img class="motif-view-photo" src="${m.photo}" alt="첨부 사진">`:''}
+      ${m.audio?`<audio controls src="${m.audio}" style="margin-top:8px;width:100%;height:32px"></audio>`:''}
+    </div>`).join('')||'<div class="ve">작성된 모티프가 없습니다.</div>';
+  const sensesHTML=[['시각',w.senses.sight],['청각',w.senses.sound],['촉각',w.senses.touch],['후각',w.senses.smell],['미각',w.senses.taste],['공감각',w.senses.synesthesia]]
+    .filter(([,v])=>v&&v.trim()).map(([k,v])=>`<div class="vs"><b>${k}:</b> ${esc(v)}</div>`).join('')||'<div class="ve">없음</div>';
+  const rhythmHTML=(w.rhythmTools&&w.rhythmTools.length)?`<div class="vs">${w.rhythmTools.map(r=>RHYTHM_LABELS[r]||r).join(' · ')}</div>`:'<div class="ve">없음</div>';
+
+  $('#modalContent').innerHTML=`
+    <div class="modal-hd">
+      <div>
+        <h2>${esc(s.sno)} ${esc(s.name)}${s.className?` <span style="background:var(--plum-bg);color:var(--plum);padding:2px 8px;border-radius:6px;font-size:12px;font-family:'Gowun Dodum',sans-serif">${esc(s.className)}</span>`:''}</h2>
+        <div class="ms">${s.status==='submitted'?`제출: ${fmt(s.submittedAt)}`:`저장: ${s.lastSavedAt?fmt(s.lastSavedAt):'없음'}`}</div>
+      </div>
+      <button class="modal-cls" onclick="closeModal()">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="vsec"><h4>모티프 채집</h4>${motifsHTML}</div>
+      <div class="vsec"><h4>추상적 관념 · 정서</h4>
+        ${w.abstractTheme?`<div class="vs"><b>관념:</b> ${esc(w.abstractTheme)}</div>`:'<div class="ve">미작성</div>'}
+        ${w.themeMood?`<div class="vs"><b>정서:</b> ${esc(w.themeMood)}</div>`:''}
+      </div>
+      <div class="vsec"><h4>감각 설계도</h4>${sensesHTML}</div>
+      <div class="vsec"><h4>운율 설계</h4>${rhythmHTML}${w.rhythmPlan?`<div class="vs" style="margin-top:7px"><b>메모:</b> ${esc(w.rhythmPlan)}</div>`:''}</div>
+      <div class="vsec"><h4>완성된 시</h4>
+        ${(w.poemTitle||w.poemBody)?`
+          ${w.poemTitle?`<div style="font-family:'Gowun Batang',serif;font-weight:700;font-size:18px;margin-bottom:12px">${esc(w.poemTitle)}</div>`:''}
+          <div class="view-poem">${esc(w.poemBody||'')}</div>`
+        :'<div class="ve">아직 작성된 시가 없습니다.</div>'}
+      </div>
+      <div class="vsec"><h4>창작 의도</h4>${w.creatorNote?`<div class="vs">${esc(w.creatorNote)}</div>`:'<div class="ve">미작성</div>'}</div>
+      <div class="dl-btns">
+        <button class="btn btn-pr btn-sm" onclick="openPrintPage('${esc(sno)}','${esc(name)}')">📄 PDF (인쇄 새 탭)</button>
+        <button class="btn btn-sage btn-sm" onclick="downloadDOCX('${esc(sno)}','${esc(name)}')">📝 Word 다운로드</button>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal()">닫기</button>
+      </div>
+    </div>`;
+  $('#modalBd').classList.add('show');
+}
+function closeModal(){ $('#modalBd').classList.remove('show'); }
+document.addEventListener('click',e=>{ if(e.target.id==='modalBd') closeModal(); });
+document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeModal(); });
+
+/* ═══════════════════════════════════════════════════════════════════════
+   PDF / DOCX
+═══════════════════════════════════════════════════════════════════════ */
+function buildPrintHTML(students){
+  const pages=students.map(s=>{
+    const w=mergeWork(s.work||{});
+    const motifs=w.motifs.filter(m=>m.sentence&&m.sentence.trim());
+    const senses=[['시각',w.senses.sight],['청각',w.senses.sound],['촉각',w.senses.touch],['후각',w.senses.smell],['미각',w.senses.taste],['공감각',w.senses.synesthesia]].filter(([,v])=>v&&v.trim());
+    const rhythmLabels=(w.rhythmTools||[]).map(r=>RHYTHM_LABELS[r]||r);
+    return `<section class="sp">
+      <div class="head"><div><div class="title">시 창작 워크숍</div><div class="meta">${esc(s.className||'')} · ${esc(s.sno)} · ${esc(s.name)}</div></div><div class="meta">제출 ${fmt(s.submittedAt)}</div></div>
+      <h2>1. 모티프 채집</h2>${motifs.length?motifs.map((m,i)=>`<div class="row"><b>${i+1}.</b> ${esc(m.sentence)}</div>${m.memo?`<div class="row sub">메모: ${esc(m.memo)}</div>`:''}${m.photo?`<img src="${m.photo}" class="motif-img" alt="첨부 사진">`:''}`).join(''):'<div class="muted">없음</div>'}
+      <h2>2. 추상적 관념 · 정서</h2>${w.abstractTheme?`<div class="row"><b>관념:</b> ${esc(w.abstractTheme)}</div>`:'<div class="muted">미작성</div>'}${w.themeMood?`<div class="row"><b>정서:</b> ${esc(w.themeMood)}</div>`:''}
+      <h2>3. 감각 설계도</h2>${senses.length?senses.map(([k,v])=>`<div class="row"><b>${k}:</b> ${esc(v)}</div>`).join(''):'<div class="muted">없음</div>'}
+      <h2>4. 운율 설계</h2>${rhythmLabels.length?`<div class="row">${esc(rhythmLabels.join(' · '))}</div>`:'<div class="muted">없음</div>'}${w.rhythmPlan?`<div class="row sub">메모: ${esc(w.rhythmPlan)}</div>`:''}
+      <h2>5. 완성된 시</h2>${w.poemTitle?`<div class="poem-title">${esc(w.poemTitle)}</div>`:''}
+      <div class="poem">${esc(w.poemBody||'(미작성)')}</div>
+      ${w.creatorNote?`<h2>창작 의도</h2><div class="row">${esc(w.creatorNote)}</div>`:''}
+    </section>`;
+  }).join('');
+  return `<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>시 창작 제출작</title>
+  <link href="https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&family=Noto+Sans+KR:wght@400;500;700&display=swap" rel="stylesheet">
+  <style>
+    @page{size:A4;margin:20mm}*{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:'Noto Sans KR',sans-serif;color:#1F1B24;font-size:11pt;line-height:1.7}
+    .sp{page-break-after:always;padding-bottom:20px}.sp:last-child{page-break-after:auto}
+    .head{border-bottom:2px solid #1F1B24;padding-bottom:12px;margin-bottom:22px;display:flex;justify-content:space-between;align-items:flex-end}
+    .title{font-family:'Gowun Batang',serif;font-size:20pt;font-weight:700}.meta{font-size:9.5pt;color:#8A8478}
+    h2{font-family:'Gowun Batang',serif;font-size:12pt;margin:18px 0 7px;padding-bottom:4px;border-bottom:1px solid #D9D2C2;color:#C8553D}
+    .row{padding:4px 0;font-size:10.5pt}.sub{font-size:9.5pt;color:#8A8478;padding-left:14px}.muted{color:#8A8478;font-style:italic;font-size:10pt}
+    .poem-title{font-family:'Gowun Batang',serif;font-size:14pt;font-weight:700;margin:12px 0 8px}
+    .poem{font-family:'Gowun Batang',serif;font-size:11pt;line-height:2.1;white-space:pre-wrap;padding:14px 0;border-top:1px dashed #D9D2C2;border-bottom:1px dashed #D9D2C2}
+    .motif-img{max-width:120px;max-height:100px;object-fit:cover;border-radius:6px;margin:6px 0;border:1px solid #D9D2C2;display:block}
+    .print-btn{position:fixed;top:14px;right:14px;padding:9px 16px;background:#1F1B24;color:white;border:none;border-radius:7px;font-size:13px;cursor:pointer;font-family:'Noto Sans KR',sans-serif}
+    @media print{.print-btn{display:none}}
+  </style></head><body>
+  <button class="print-btn" onclick="window.print()">📄 PDF로 저장</button>${pages}</body></html>`;
+}
+
+function openPrintPage(sno,name){
+  const s=_latestStudents.find(x=>x.sno===sno&&x.name===name);
+  if(!s) return;
+  const win=window.open('','_blank'); win.document.write(buildPrintHTML([s])); win.document.close();
+}
+async function downloadAllPrint(){
+  const students=_latestStudents.filter(s=>s.status==='submitted');
+  if(!students.length){ toast('제출한 학생이 없어요','err'); return; }
+  const win=window.open('','_blank'); win.document.write(buildPrintHTML(students)); win.document.close();
+}
+
+async function downloadDOCX(sno,name){
+  const s=_latestStudents.find(x=>x.sno===sno&&x.name===name);
+  if(!s) return;
+  const w=mergeWork(s.work||{});
+  const rhythmLabels=(w.rhythmTools||[]).map(r=>RHYTHM_LABELS[r]||r);
+  try{
+    const {Document,Packer,Paragraph,TextRun,HeadingLevel,BorderStyle}=docx;
+    const fnt='맑은 고딕';
+    const h=(text,color)=>new Paragraph({heading:HeadingLevel.HEADING_2,spacing:{before:320,after:100},children:[new TextRun({text,bold:true,size:24,color:color||'C8553D',font:fnt})]});
+    const p=(text,opts={})=>new Paragraph({spacing:{after:80,line:340},children:[new TextRun({text:text||'',size:21,font:fnt,...opts})]});
+    const pb=(lbl,txt)=>new Paragraph({spacing:{after:80,line:340},children:[new TextRun({text:lbl+' ',bold:true,size:21,font:fnt}),new TextRun({text:txt||'',size:21,font:fnt})]});
+    const els=[];
+    els.push(new Paragraph({spacing:{after:80},children:[new TextRun({text:'시 창작 워크숍',bold:true,size:34,font:fnt})]}));
+    els.push(new Paragraph({spacing:{after:220},border:{bottom:{style:BorderStyle.SINGLE,size:10,color:'1F1B24'}},children:[new TextRun({text:`${s.className||''} · ${s.sno} · ${s.name}    제출 ${fmt(s.submittedAt)}`,size:19,color:'8A8478',font:fnt})]}));
+    els.push(h('1. 모티프 채집'));
+    const motifs=w.motifs.filter(m=>m.sentence&&m.sentence.trim());
+    if(motifs.length) motifs.forEach((m,i)=>{ els.push(pb(`${i+1}.`,m.sentence)); if(m.memo) els.push(p(`   메모: ${m.memo}`,{italics:true,color:'8A8478'})); });
+    else els.push(p('없음',{italics:true,color:'8A8478'}));
+    els.push(h('2. 추상적 관념 · 정서'));
+    if(w.abstractTheme) els.push(pb('관념:',w.abstractTheme)); else els.push(p('미작성',{italics:true,color:'8A8478'}));
+    if(w.themeMood) els.push(pb('정서:',w.themeMood));
+    els.push(h('3. 감각 설계도'));
+    const senses=[['시각',w.senses.sight],['청각',w.senses.sound],['촉각',w.senses.touch],['후각',w.senses.smell],['미각',w.senses.taste],['공감각',w.senses.synesthesia]].filter(([,v])=>v&&v.trim());
+    if(senses.length) senses.forEach(([k,v])=>els.push(pb(`${k}:`,v))); else els.push(p('없음',{italics:true,color:'8A8478'}));
+    els.push(h('4. 운율 설계'));
+    if(rhythmLabels.length) els.push(pb('선택:',rhythmLabels.join(' · ')));
+    if(w.rhythmPlan) els.push(pb('메모:',w.rhythmPlan));
+    if(!rhythmLabels.length&&!w.rhythmPlan) els.push(p('미작성',{italics:true,color:'8A8478'}));
+    els.push(h('5. 완성된 시'));
+    if(w.poemTitle) els.push(new Paragraph({spacing:{before:100,after:180},children:[new TextRun({text:w.poemTitle,bold:true,size:30,font:fnt})]}));
+    if(w.poemBody) w.poemBody.split('\n').forEach(line=>els.push(new Paragraph({spacing:{after:50,line:420},children:[new TextRun({text:line,size:23,font:fnt})]})));
+    else els.push(p('(미작성)',{italics:true,color:'8A8478'}));
+    if(w.creatorNote){ els.push(h('창작 의도')); els.push(p(w.creatorNote)); }
+    const ddoc=new Document({creator:'시 창작 워크숍',title:`${s.sno} ${s.name}`,sections:[{properties:{page:{size:{width:11906,height:16838},margin:{top:1134,right:1134,bottom:1134,left:1134}}},children:els}]});
+    const blob=await Packer.toBlob(ddoc);
+    saveAs(blob,`${s.sno}_${s.name}_시창작.docx`);
+    toast('Word 파일 다운로드 완료','ok');
+  } catch(err){ console.error(err); toast('Word 생성 중 오류가 발생했어요','err'); }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   PWA
+═══════════════════════════════════════════════════════════════════════ */
+(function(){
+  function makeIcon(cb){
+    var c=document.createElement('canvas'); c.width=c.height=512;
+    var ctx=c.getContext('2d');
+    ctx.fillStyle='#F2EDE3'; ctx.beginPath(); ctx.arc(256,256,256,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='rgba(200,85,61,0.1)'; ctx.beginPath(); ctx.arc(256,256,256,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='#C8553D'; ctx.font='bold 280px serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('\uC2DC',256,270);
+    c.toBlob(function(blob){ cb(URL.createObjectURL(blob)); },'image/png');
+  }
+  makeIcon(function(iconURL){
+    var aLink=document.getElementById('appleIcon'); if(aLink) aLink.href=iconURL;
+    var mLink=document.getElementById('pwaManifest');
+    if(mLink){
+      var m={name:'\uc2dc \ucc3d\uc791 \uc6cc\ud06c\uc20d',short_name:'\uc2dccc\uc791',start_url:'./',display:'standalone',background_color:'#F2EDE3',theme_color:'#F2EDE3',orientation:'portrait-primary',icons:[{src:iconURL,sizes:'512x512',type:'image/png',purpose:'any maskable'}]};
+      var mBlob=new Blob([JSON.stringify(m)],{type:'application/json'}); mLink.href=URL.createObjectURL(mBlob);
+    }
+  });
+  if('serviceWorker' in navigator){
+    var sw=["const CACHE='pw-fb-v1';","const EXT=['https://fonts.gstatic.com','https://fonts.googleapis.com'];","self.addEventListener('install',e=>{self.skipWaiting();});","self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k)))));self.clients.claim();});","self.addEventListener('fetch',e=>{if(e.request.method!=='GET') return;e.respondWith(caches.match(e.request).then(hit=>{if(hit) return hit;return fetch(e.request).then(res=>{if(res.ok&&EXT.some(u=>e.request.url.startsWith(u))){var clone=res.clone();caches.open(CACHE).then(c=>c.put(e.request,clone));}return res;}).catch(()=>hit);}));});"].join('\n');
+    var swBlob=new Blob([sw],{type:'application/javascript'}); navigator.serviceWorker.register(URL.createObjectURL(swBlob),{scope:'./'}).catch(function(){});
+  }
+  var isIOS=/ipad|iphone|ipod/i.test(navigator.userAgent);
+  if(isIOS&&!window.navigator.standalone){
+    setTimeout(function(){
+      var el=document.createElement('div'); el.id='iosBanner';
+      el.style.cssText='position:fixed;bottom:0;left:0;right:0;background:#1F1B24;color:#F2EDE3;padding:14px 20px 20px;font-family:Gowun Dodum,sans-serif;font-size:13px;z-index:9999;display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:2px solid #C8553D';
+      var span=document.createElement('span'); span.innerHTML='📌 <b>홈 화면에 추가</b>하면 앱처럼 사용할 수 있어요<br><span style="opacity:.7;font-size:11.5px">Safari 공유 버튼 → 홈 화면에 추가</span>';
+      var btn=document.createElement('button'); btn.textContent='닫기'; btn.style.cssText='background:none;border:1px solid rgba(255,255,255,.3);color:#F2EDE3;padding:7px 12px;border-radius:7px;font-family:inherit;cursor:pointer;font-size:12px;white-space:nowrap'; btn.onclick=function(){ el.remove(); };
+      el.appendChild(span); el.appendChild(btn); document.body.appendChild(el);
+    },3000);
+  }
+})();
+
+/* ── INIT ──────────────────────────────────────────────────────────────── */
+window._appFunctions={render,logout,switchLogin,doStudentLogin,doAdminLogin,saveWork,submitWork,addMotif,removeMotif,openPhotoCapture,openPhotoFile,openAudioFile,toggleRecord,removePhoto,removeAudio,viewStudent,closeModal,openPrintPage,downloadAllPrint,downloadDOCX,toggleSub,switchAdmTab,switchClass,addOneStudent,addBulkStudents,removeStudentConfirm,exportJSON};
+Object.assign(window,window._appFunctions);
+
+render();
+</script>
+</head>
+<body>
+<!-- PWA 메타 -->
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="시창작">
+<meta name="theme-color" content="#F2EDE3">
+<link id="pwaManifest" rel="manifest" href="blob:null/741f81df-1a47-4367-acb6-24189784bc52">
+<link rel="apple-touch-icon" id="appleIcon" href="blob:null/b1a061d5-94a3-4727-bf44-cf597fc1ced7">
+
+<header class="hd" id="hd">
+  <div class="hd-brand">
+    <span class="b1">poetry</span><span class="dot"></span><span class="b2">시 창작 워크숍</span>
+  </div>
+  <div class="hd-right" id="hdRight"></div>
+</header>
+
+<main id="app"><div class="login-bg"><div class="login-card">
+      <div class="login-meta">poetry workshop · login</div>
+      <div class="login-title">시 창작 워크숍</div>
+      <div class="login-sub">학번과 이름을 입력하고 시작해요.</div>
+      
+      <div class="err" id="le"></div>
+      <div class="field"><label>학번</label><input id="lsno" type="text" placeholder="예: 20301" autocomplete="off"></div>
+      <div class="field"><label>이름</label><input id="lname" type="text" placeholder="홍길동" autocomplete="off"></div>
+      <div class="login-actions">
+        <button class="btn btn-pr" onclick="doStudentLogin()">시작하기</button>
+      </div>
+      <div class="login-toggle">관리자이신가요?<a onclick="switchLogin(&#39;admin&#39;)">관리자 로그인</a></div>
+    </div></div></main>
+
+<div class="toast" id="toast"></div>
+<div class="modal-bd" id="modalBd"><div class="modal" id="modalContent"></div></div>
+<input type="file" id="photoInput" accept="image/*" capture="environment" style="display:none">
+<input type="file" id="photoFileInput" accept="image/*" style="display:none">
+<input type="file" id="audioFileInput" accept="audio/*" style="display:none">
+
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --cream:#F2EDE3;--cream2:#EBE5D8;--cream3:#F7F2EA;--white:#FDFBF6;
+  --ink:#1F1B24;--ink2:#3D3744;--muted:#8A8478;--line:#D9D2C2;--line2:#E8E2D3;
+  --red:#C8553D;--red-s:#E89B8A;--red-bg:#FDF1ED;
+  --sage:#6B7F58;--sage-s:#B5C09F;--sage-bg:#EFF2E8;
+  --gold:#C9A961;--gold-bg:#FAF3DD;
+  --plum:#5B3B5C;--plum-bg:#F0E6F0;--pink:#E8B4B8;
+  --sh-sm:0 1px 3px rgba(31,27,36,.06),0 2px 8px rgba(31,27,36,.05);
+  --sh:0 2px 6px rgba(31,27,36,.07),0 12px 32px rgba(31,27,36,.08);
+  --sh-lg:0 4px 12px rgba(31,27,36,.08),0 24px 64px rgba(31,27,36,.12);
+}
+html{scroll-behavior:smooth}
+body{background:var(--cream);color:var(--ink);font-family:'Gowun Dodum','Noto Sans KR',sans-serif;min-height:100vh;overflow-x:hidden}
+button{font-family:inherit;cursor:pointer;border:none;background:none}
+input,textarea,select{font-family:inherit}
+input:focus,textarea:focus,select:focus{outline:none}
+.serif{font-family:'Gowun Batang',serif}.ital{font-family:'Instrument Serif',serif;font-style:italic}
+/* Loading */
+.loading-wrap{min-height:60vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px}
+.loading-spin{width:40px;height:40px;border:3px solid var(--line);border-top-color:var(--red);border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.loading-msg{font-size:14px;color:var(--muted)}
+/* Header */
+.hd{position:sticky;top:0;z-index:50;background:rgba(253,251,246,.88);backdrop-filter:blur(14px);border-bottom:1px solid var(--line);padding:13px 24px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.hd-brand{display:flex;align-items:baseline;gap:7px}
+.hd-brand .b1{font-family:'Instrument Serif',serif;font-style:italic;font-size:17px;color:var(--ink)}
+.hd-brand .b2{font-family:'Gowun Batang',serif;font-weight:700;font-size:16px;color:var(--ink)}
+.hd-brand .dot{width:5px;height:5px;border-radius:50%;background:var(--red);display:inline-block;flex-shrink:0}
+.hd-right{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--muted)}
+.hd-right .uname{color:var(--ink);font-weight:700}
+.hd-right .cls-tag{background:var(--plum-bg);color:var(--plum);border-radius:6px;padding:3px 9px;font-size:12px;font-weight:700}
+.hd-right .btn-lk{color:var(--muted);font-size:12px;padding:6px 12px;border-radius:6px;transition:all .2s}.hd-right .btn-lk:hover{background:var(--cream2);color:var(--ink)}
+/* Buttons */
+.btn{display:inline-flex;align-items:center;gap:7px;padding:10px 20px;border-radius:10px;font-size:13.5px;font-weight:700;transition:all .25s cubic-bezier(.16,.84,.32,1);font-family:'Gowun Dodum',sans-serif}
+.btn-pr{background:var(--ink);color:var(--cream)}.btn-pr:hover{background:var(--red);transform:translateY(-2px);box-shadow:var(--sh)}
+.btn-sc{background:var(--white);color:var(--ink);border:1px solid var(--line)}.btn-sc:hover{background:var(--cream3);border-color:var(--ink)}
+.btn-sage{background:var(--sage);color:var(--cream)}.btn-sage:hover{background:#5a6c4a;transform:translateY(-2px);box-shadow:var(--sh)}
+.btn-gold{background:var(--gold);color:var(--ink)}.btn-gold:hover{background:#b89651}
+.btn-red{background:var(--red);color:var(--cream)}.btn-red:hover{background:var(--ink)}
+.btn-sm{padding:6px 11px;font-size:12px;border-radius:7px}
+.btn-ghost{background:transparent;color:var(--muted);border:1px solid var(--line);padding:6px 11px;font-size:12px;border-radius:7px}.btn-ghost:hover{color:var(--ink);border-color:var(--ink)}
+.btn:disabled{opacity:.4;cursor:not-allowed;transform:none!important}
+/* Layout */
+.wrap{max-width:1040px;margin:0 auto;padding:28px 24px 80px;position:relative;z-index:2}
+.wrap.narrow{max-width:680px}
+/* Login */
+.login-bg{min-height:calc(100vh - 58px);display:flex;align-items:center;justify-content:center;padding:32px 20px}
+.login-card{width:100%;max-width:440px;background:var(--white);border-radius:18px;border:1px solid var(--line);padding:44px 40px;box-shadow:var(--sh);position:relative;overflow:hidden}
+.login-card::before{content:'';position:absolute;top:-60px;right:-60px;width:180px;height:180px;border-radius:50%;background:var(--red);opacity:.07}
+.login-card::after{content:'';position:absolute;bottom:-50px;left:-50px;width:130px;height:130px;border-radius:50%;background:var(--sage);opacity:.07}
+.login-meta{font-family:'Instrument Serif',serif;font-style:italic;font-size:13px;color:var(--muted);margin-bottom:10px}
+.login-title{font-family:'Gowun Batang',serif;font-weight:700;font-size:26px;letter-spacing:-.02em;color:var(--ink);margin-bottom:6px}
+.login-sub{font-size:13.5px;color:var(--muted);margin-bottom:30px}
+.notice-box{background:var(--red-bg);color:var(--red);border:1px solid var(--red-s);border-radius:9px;padding:11px 14px;font-size:13px;margin-bottom:16px;font-weight:700;text-align:center}
+.field{margin-bottom:16px;position:relative;z-index:2}
+.field label{display:block;font-size:11.5px;color:var(--muted);margin-bottom:7px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+.field input,.field textarea,.field select{width:100%;padding:12px 15px;border:1.5px solid var(--line);border-radius:9px;font-size:14.5px;background:var(--cream3);color:var(--ink);transition:all .2s}
+.field input:focus,.field textarea:focus,.field select:focus{border-color:var(--ink);background:var(--white)}
+.login-actions{margin-top:24px;display:flex;flex-direction:column;gap:10px;position:relative;z-index:2}
+.login-actions .btn{width:100%;justify-content:center;padding:13px}
+.login-toggle{margin-top:24px;padding-top:18px;border-top:1px solid var(--line);text-align:center;font-size:12px;color:var(--muted);position:relative;z-index:2}
+.login-toggle a{color:var(--red);cursor:pointer;margin-left:5px;font-weight:700}.login-toggle a:hover{text-decoration:underline}
+.err{background:var(--red-bg);color:var(--red);padding:9px 13px;border-radius:7px;font-size:12.5px;margin-bottom:14px;border:1px solid var(--red-s);display:none}.err.show{display:block}
+/* Page head */
+.ph{margin-bottom:32px}
+.ph .sl{display:inline-flex;align-items:center;gap:9px;font-size:11.5px;letter-spacing:.15em;text-transform:uppercase;color:var(--muted);margin-bottom:12px}
+.ph .sl .d{width:5px;height:5px;background:var(--red);border-radius:50%}
+.ph h1{font-family:'Gowun Batang',serif;font-weight:700;font-size:clamp(28px,4vw,42px);line-height:1.18;letter-spacing:-.02em;color:var(--ink);margin-bottom:10px}
+.ph h1 .ac{color:var(--red);font-family:'Instrument Serif',serif;font-style:italic;font-weight:400}
+.ph p{font-size:14.5px;color:var(--ink2);line-height:1.75}
+/* Progress */
+.prog-bar-wrap{background:var(--white);border:1px solid var(--line);border-radius:13px;padding:18px 24px;margin-bottom:22px;display:flex;align-items:center;gap:20px;box-shadow:var(--sh-sm)}
+.prog-num{font-family:'Instrument Serif',serif;font-style:italic;font-size:34px;color:var(--ink);line-height:1}.prog-num span{color:var(--red)}
+.prog-track{flex:1;height:5px;background:var(--cream2);border-radius:999px;overflow:hidden}
+.prog-fill{height:100%;background:linear-gradient(90deg,var(--red),var(--gold));border-radius:999px;transition:width .7s cubic-bezier(.16,.84,.32,1)}
+.prog-info{font-size:12.5px;color:var(--muted)}.prog-info b{color:var(--ink)}
+/* Submit banners */
+.submit-open{background:linear-gradient(135deg,var(--sage),#5a6c4a);color:var(--cream);padding:24px 30px;border-radius:14px;margin-bottom:22px;position:relative;overflow:hidden}
+.submit-open::before{content:'';position:absolute;top:-40px;right:-40px;width:130px;height:130px;background:var(--gold);border-radius:50%;opacity:.2}
+.submit-open .st{font-family:'Gowun Batang',serif;font-weight:700;font-size:20px;margin-bottom:6px}
+.submit-open .sd{font-size:13px;line-height:1.7;opacity:.9}
+.submit-locked{background:var(--cream2);border:1px dashed var(--line);color:var(--muted);padding:14px 18px;border-radius:9px;text-align:center;font-size:13px;margin-bottom:22px}
+/* Steps */
+.step-wrap{background:var(--white);border-radius:15px;border:1px solid var(--line);box-shadow:var(--sh-sm);margin-bottom:16px;overflow:hidden;transition:border-color .3s}
+.step-wrap.done{border-left:4px solid var(--sage)}.step-wrap.ing{border-left:4px solid var(--gold)}
+.step-hd{padding:18px 24px;display:grid;grid-template-columns:48px 1fr auto;gap:16px;align-items:center;cursor:pointer;transition:background .2s;-webkit-tap-highlight-color:transparent}
+.step-hd:hover,.step-hd.open{background:var(--cream3)}.step-hd.open{border-bottom:1px solid var(--line2)}
+.step-num{width:40px;height:40px;border-radius:50%;background:var(--cream2);color:var(--ink2);display:flex;align-items:center;justify-content:center;font-family:'Instrument Serif',serif;font-style:italic;font-size:20px;transition:all .3s;flex-shrink:0}
+.step-wrap.done .step-num{background:var(--sage);color:var(--cream)}.step-wrap.ing .step-num{background:var(--gold);color:var(--ink)}
+.step-tw{min-width:0}.step-title{font-family:'Gowun Batang',serif;font-weight:700;font-size:17px;color:var(--ink);margin-bottom:2px}.step-sub{font-size:12.5px;color:var(--muted)}
+.step-right{display:flex;align-items:center;gap:10px}
+.step-tag{padding:3px 9px;border-radius:999px;font-size:11px;letter-spacing:.06em;font-weight:700;white-space:nowrap}
+.step-tag.todo{background:var(--cream2);color:var(--muted)}.step-tag.ing{background:var(--gold-bg);color:var(--gold)}.step-tag.done{background:var(--sage-bg);color:var(--sage)}
+.step-chev{color:var(--muted);font-size:17px;transition:transform .3s;flex-shrink:0}.step-hd.open .step-chev{transform:rotate(180deg)}
+.step-body{max-height:0;overflow:hidden;transition:max-height .55s cubic-bezier(.16,.84,.32,1)}.step-body.open{max-height:8000px}
+.step-inner{padding:24px 28px 32px}
+/* Guide */
+.guide{background:var(--cream3);border-left:3px solid var(--red);padding:14px 18px;border-radius:0 9px 9px 0;margin-bottom:20px;font-size:13px;line-height:1.75;color:var(--ink2)}
+.guide b{color:var(--ink)}.guide .glbl{display:block;font-size:10.5px;text-transform:uppercase;letter-spacing:.13em;color:var(--red);margin-bottom:4px;font-weight:700}
+/* Form */
+.f-label{display:block;font-size:11.5px;color:var(--muted);margin-bottom:7px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+.f-input{width:100%;padding:11px 14px;border:1.5px solid var(--line);border-radius:8px;font-size:14px;background:var(--cream3);color:var(--ink);transition:all .2s;font-family:'Gowun Batang',serif}
+.f-input:focus{border-color:var(--ink);background:var(--white)}
+.f-ta{width:100%;padding:11px 14px;border:1.5px solid var(--line);border-radius:8px;font-size:14px;background:var(--cream3);color:var(--ink);transition:all .2s;resize:vertical;min-height:80px;font-family:'Gowun Batang',serif;line-height:1.7}
+.f-ta:focus{border-color:var(--ink);background:var(--white)}
+.f-help{font-size:11.5px;color:var(--muted);margin-top:5px;line-height:1.5}
+.fgrid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+/* Motif */
+.motif-card{background:var(--cream3);border:1.5px solid var(--line);border-radius:13px;padding:20px;margin-bottom:14px;transition:border-color .2s}
+.motif-card:focus-within{border-color:var(--ink2)}
+.motif-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
+.motif-num{font-family:'Instrument Serif',serif;font-style:italic;font-size:28px;line-height:1}
+.motif-del{width:28px;height:28px;border-radius:50%;background:var(--line);color:var(--muted);font-size:14px;display:flex;align-items:center;justify-content:center;transition:all .2s}.motif-del:hover{background:var(--red);color:var(--cream)}
+.motif-fields{display:flex;flex-direction:column;gap:12px;margin-bottom:16px}
+.motif-media{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-start}
+.motif-attach-btn{display:inline-flex;align-items:center;gap:7px;padding:9px 16px;background:var(--white);border:1.5px solid var(--line);border-radius:9px;font-size:13px;color:var(--ink2);transition:all .2s;cursor:pointer;font-family:'Gowun Dodum',sans-serif}
+.motif-attach-btn:hover{border-color:var(--ink);background:var(--cream3)}
+.motif-attach-btn.rec-active{background:var(--red);color:var(--cream);border-color:var(--red);animation:puls 1.2s ease-in-out infinite}
+@keyframes puls{0%,100%{opacity:1}50%{opacity:.75}}
+.motif-add{width:100%;padding:11px;background:var(--white);border:1.5px dashed var(--line);border-radius:10px;font-size:13px;color:var(--muted);transition:all .2s;font-family:'Gowun Dodum',sans-serif;margin-top:4px}
+.motif-add:hover{border-color:var(--ink);color:var(--ink);border-style:solid}
+.motif-previews{margin-top:12px;display:flex;flex-direction:column;gap:10px}
+.motif-photo-prev{position:relative;display:inline-block}
+.motif-photo-prev img{max-width:100%;max-height:200px;border-radius:9px;border:1.5px solid var(--line);display:block;object-fit:cover}
+.prev-del{position:absolute;top:-7px;right:-7px;width:22px;height:22px;border-radius:50%;background:var(--red);color:var(--cream);font-size:13px;display:flex;align-items:center;justify-content:center;transition:all .2s;z-index:1}
+.prev-del:hover{background:var(--ink)}
+.motif-audio-prev{display:flex;align-items:center;gap:10px;background:var(--white);border:1.5px solid var(--line);border-radius:9px;padding:10px 14px}
+.audio-del{width:26px;height:26px;border-radius:50%;background:var(--line);color:var(--muted);font-size:13px;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:all .2s}.audio-del:hover{background:var(--red);color:var(--cream)}
+/* Senses */
+.sense-row{display:grid;grid-template-columns:110px 1fr;gap:10px;margin-bottom:10px;align-items:stretch}
+.sense-lbl{background:var(--white);border-radius:8px;padding:10px 13px;display:flex;flex-direction:column;justify-content:center;border-left:3px solid var(--clr,var(--line))}
+.sense-lbl .sn{font-family:'Gowun Batang',serif;font-weight:700;font-size:13.5px;color:var(--ink)}.sense-lbl .sh{font-size:11px;color:var(--muted);margin-top:2px}
+/* Rhythm */
+.rhythm-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.rh-item{display:flex;gap:11px;align-items:flex-start;padding:13px 16px;background:var(--cream3);border-radius:9px;border:1.5px solid var(--line);cursor:pointer;transition:all .2s}
+.rh-item:hover{background:var(--white);border-color:var(--ink2)}.rh-item input{accent-color:var(--red);margin-top:3px;flex-shrink:0}
+.rh-item .rt{font-family:'Gowun Batang',serif;font-weight:700;font-size:13px;color:var(--ink);margin-bottom:2px}.rh-item .rd{font-size:11.5px;color:var(--muted);line-height:1.5}
+/* Poem */
+.poem-box{background:var(--white);border:1.5px solid var(--line);border-radius:12px;padding:24px 28px;transition:border-color .2s}.poem-box:focus-within{border-color:var(--ink)}
+.poem-box textarea{width:100%;border:none;background:transparent;font-family:'Gowun Batang',serif;font-size:17px;line-height:2.15;color:var(--ink);resize:vertical;min-height:300px}
+.poem-meta{margin-top:12px;padding-top:12px;border-top:1px solid var(--line2);font-size:11.5px;color:var(--muted);text-align:right}
+/* Action bar */
+.action-bar{margin-top:32px;padding:20px 24px;background:var(--white);border-radius:13px;border:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap;box-shadow:var(--sh-sm)}
+.action-bar .ai{flex:1;min-width:180px;font-size:12.5px;color:var(--muted)}.action-bar .ai b{color:var(--ink)}
+/* Admin */
+.stats-g{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:20px}
+.stat-c{background:var(--white);border:1px solid var(--line);border-radius:11px;padding:18px 20px;box-shadow:var(--sh-sm)}
+.stat-c .sv{font-family:'Instrument Serif',serif;font-style:italic;font-size:34px;color:var(--ink);line-height:1;margin-bottom:3px}
+.stat-c .sl{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;font-weight:700}
+.stat-c.sage .sv{color:var(--sage)}.stat-c.gold .sv{color:var(--gold)}.stat-c.red .sv{color:var(--red)}
+.sub-ctrl{background:var(--white);border:1px solid var(--line);border-radius:13px;padding:20px 24px;display:flex;align-items:center;gap:18px;box-shadow:var(--sh-sm);margin-bottom:18px}
+.sub-ctrl .sct{font-family:'Gowun Batang',serif;font-weight:700;font-size:15px;color:var(--ink);margin-bottom:3px}.sub-ctrl .scs{font-size:12px;color:var(--muted)}
+.sub-ctrl .sck{display:flex;align-items:center;gap:11px;margin-left:auto}
+.sub-ctrl .scst{font-size:12.5px;font-weight:700;color:var(--ink)}.sub-ctrl .scst.off{color:var(--muted)}
+.tgl{position:relative;width:48px;height:25px;background:var(--line);border-radius:999px;transition:background .3s;cursor:pointer;flex-shrink:0}.tgl.on{background:var(--sage)}
+.tgl::after{content:'';position:absolute;top:2.5px;left:2.5px;width:20px;height:20px;background:white;border-radius:50%;transition:transform .3s;box-shadow:0 2px 4px rgba(0,0,0,.15)}.tgl.on::after{transform:translateX(23px)}
+.cls-tabs{display:flex;gap:3px;margin-bottom:22px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:0}
+.cls-tab{padding:10px 18px;font-size:13px;color:var(--muted);font-weight:700;border-bottom:2.5px solid transparent;margin-bottom:-1px;transition:all .2s;white-space:nowrap;cursor:pointer}.cls-tab:hover{color:var(--ink)}.cls-tab.active{color:var(--red);border-bottom-color:var(--red)}
+.adm-tabs{display:flex;gap:3px;border-bottom:1px solid var(--line);margin-bottom:24px}
+.adm-tab{padding:10px 20px;font-size:13px;color:var(--muted);font-weight:700;border-bottom:2.5px solid transparent;margin-bottom:-1px;transition:all .2s;cursor:pointer}.adm-tab:hover{color:var(--ink)}.adm-tab.active{color:var(--red);border-bottom-color:var(--red)}
+.adm-panel{display:none}.adm-panel.active{display:block}
+.adm-card{background:var(--white);border:1px solid var(--line);border-radius:13px;padding:24px 28px;box-shadow:var(--sh-sm);margin-bottom:18px}
+.adm-card h3{font-family:'Gowun Batang',serif;font-weight:700;font-size:17px;color:var(--ink);margin-bottom:3px}.adm-card .ah{font-size:12.5px;color:var(--muted);margin-bottom:18px}
+.reg-form{display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:10px;align-items:end}
+.stbl{width:100%;border-collapse:collapse}
+.stbl thead th{text-align:left;padding:11px 13px;font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);border-bottom:1.5px solid var(--line);font-weight:700}
+.stbl tbody td{padding:13px;border-bottom:1px solid var(--line2);font-size:13.5px;color:var(--ink);vertical-align:middle}
+.stbl tbody tr:hover{background:var(--cream3)}.stbl .col-sno{font-family:'Gowun Batang',serif;font-weight:700}
+.col-cls{background:var(--plum-bg);color:var(--plum);padding:3px 9px;border-radius:6px;font-size:12px;font-weight:700;white-space:nowrap;display:inline-block}
+.row-acts{display:flex;gap:6px}
+.s-badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}
+.s-badge.e{background:var(--cream2);color:var(--muted)}.s-badge.d{background:var(--gold-bg);color:var(--gold)}.s-badge.s{background:var(--sage-bg);color:var(--sage)}
+.bulk-area{width:100%;padding:11px 14px;border:1.5px solid var(--line);border-radius:9px;font-size:13px;background:var(--cream3);min-height:90px;resize:vertical;font-family:'Noto Sans KR',sans-serif;line-height:1.65}
+.bulk-area:focus{border-color:var(--ink);background:var(--white)}
+.bulk-help{font-size:11.5px;color:var(--muted);margin-top:5px;line-height:1.5}.bulk-acts{margin-top:10px;display:flex;gap:8px}
+/* Modal */
+.modal-bd{position:fixed;inset:0;background:rgba(31,27,36,.52);backdrop-filter:blur(5px);z-index:100;display:none;align-items:center;justify-content:center;padding:24px}.modal-bd.show{display:flex}
+.modal{background:var(--cream);width:100%;max-width:700px;max-height:88vh;overflow-y:auto;border-radius:16px;border:1px solid var(--line);box-shadow:var(--sh-lg)}
+.modal-hd{padding:20px 24px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:flex-start;position:sticky;top:0;background:var(--cream);z-index:1}
+.modal-hd h2{font-family:'Gowun Batang',serif;font-weight:700;font-size:19px;color:var(--ink);margin-bottom:3px}.modal-hd .ms{font-size:12px;color:var(--muted)}
+.modal-cls{width:30px;height:30px;border-radius:50%;background:var(--cream2);color:var(--ink2);font-size:17px;display:flex;align-items:center;justify-content:center;transition:all .2s}.modal-cls:hover{background:var(--ink);color:var(--cream)}
+.modal-body{padding:24px}
+.vs{font-size:13.5px;color:var(--ink2);line-height:1.75;padding:9px 13px;background:var(--white);border-radius:7px;margin-bottom:7px;white-space:pre-wrap;border:1px solid var(--line)}
+.ve{font-size:12.5px;color:var(--muted);font-style:italic;padding:5px 0}
+.vsec{margin-bottom:24px}.vsec h4{font-family:'Gowun Batang',serif;font-weight:700;font-size:13.5px;color:var(--ink);margin-bottom:10px;padding-bottom:7px;border-bottom:1px solid var(--line)}
+.view-poem{background:var(--white);border:1px solid var(--line);border-radius:9px;padding:20px 24px;font-family:'Gowun Batang',serif;font-size:15px;line-height:2.15;white-space:pre-wrap;color:var(--ink)}
+.motif-view-photo{max-width:100%;max-height:160px;border-radius:8px;margin-top:6px;display:block;object-fit:cover;border:1px solid var(--line)}
+.dl-btns{margin-top:20px;padding-top:18px;border-top:1px solid var(--line);display:flex;gap:9px;flex-wrap:wrap}
+/* Toast */
+.toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--ink);color:var(--cream);padding:12px 22px;border-radius:9px;font-size:13.5px;font-weight:700;box-shadow:var(--sh-lg);opacity:0;pointer-events:none;transition:all .35s cubic-bezier(.16,.84,.32,1);z-index:200;white-space:nowrap}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}.toast.ok{background:var(--sage)}.toast.err{background:var(--red)}
+/* Responsive */
+@media(max-width:720px){
+  .stats-g{grid-template-columns:repeat(2,1fr)}.reg-form{grid-template-columns:1fr}
+  .fgrid2,.rhythm-grid{grid-template-columns:1fr}.sense-row{grid-template-columns:1fr}
+  .wrap{padding:20px 16px 60px}.step-inner{padding:18px 18px 26px}.adm-card{padding:18px 20px}
+}
+@media(max-width:480px){
+  .hd{padding:11px 16px}.hd-brand .b2{display:none}
+  .step-hd{grid-template-columns:38px 1fr auto;gap:10px;padding:15px 16px}.step-num{width:36px;height:36px;font-size:18px}
+}
+</style>
+
+
+</body></html>
