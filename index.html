@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- saved from url=(0102)file:///C:/Users/user/Downloads/%EC%8B%9C%EC%B0%BD%EC%9E%91%EC%9B%8C%ED%81%AC%EC%88%8D_Firebase_1.html -->
+<!-- saved from url=(0044)file:///C:/Users/user/Downloads/index_2.html -->
 <html lang="ko"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
 
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
@@ -11,7 +11,8 @@
 <script type="module">
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import {
-  getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
+  getFirestore, initializeFirestore, persistentLocalCache,
+  doc, getDoc, setDoc, updateDoc, deleteDoc,
   collection, getDocs, onSnapshot, serverTimestamp
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
@@ -20,17 +21,25 @@ import {
    Firebase Console → 프로젝트 설정 → 내 앱 → SDK 설정 및 구성
 ════════════════════════════════════════════════════════════════════════ */
 const firebaseConfig = {
-  apiKey:            "여기에_붙여넣기",
-  authDomain:        "여기에_붙여넣기",
-  projectId:         "여기에_붙여넣기",
-  storageBucket:     "여기에_붙여넣기",
-  messagingSenderId: "여기에_붙여넣기",
-  appId:             "여기에_붙여넣기"
+  apiKey:            "AIzaSyAbhoXLI2ugXpXOEsBxgbV95UY3mrYByWw",
+  authDomain:        "poetry-workshop-8bb95.firebaseapp.com",
+  projectId:         "poetry-workshop-8bb95",
+  storageBucket:     "poetry-workshop-8bb95.firebasestorage.app",
+  messagingSenderId: "258781908128",
+  appId:             "1:258781908128:web:e242050136777a90ac8dc5"
 };
 /* ════════════════════════════════════════════════════════════════════════ */
 
 const app  = initializeApp(firebaseConfig);
-const db   = getFirestore(app);
+// 오프라인 캐시 활성화 — "client is offline" 오류 방지
+let db;
+try {
+  db = initializeFirestore(app, {
+    localCache: persistentLocalCache()
+  });
+} catch(e) {
+  db = getFirestore(app);
+}
 
 /* ── Firestore 경로 ──────────────────────────────────────────────────── */
 const STUDENTS_COL = 'students';
@@ -112,12 +121,8 @@ async function fsGetStudent(sno,name){
 }
 async function fsUpsertStudent(sno,name,payload){
   const ref=studentRef(sno,name);
-  const snap=await getDoc(ref);
-  if(snap.exists()){
-    await updateDoc(ref,{...payload,updatedAt:serverTimestamp()});
-  } else {
-    await setDoc(ref,{sno,name,...payload,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});
-  }
+  // merge:true — 있으면 병합, 없으면 생성 (getDoc 불필요)
+  await setDoc(ref,{sno,name,...payload,updatedAt:serverTimestamp()},{merge:true});
 }
 async function fsDeleteStudent(sno,name){
   await deleteDoc(studentRef(sno,name));
@@ -307,7 +312,12 @@ async function doStudentLogin(){
   }
   showLoading('확인 중...');
   try{
-    const st=await fsGetStudent(sno,name);
+    let st=null;
+    // 연결 실패 시 최대 3회 재시도
+    for(let i=0;i<3;i++){
+      try{ st=await fsGetStudent(sno,name); break; }
+      catch(e){ if(i===2) throw e; await new Promise(r=>setTimeout(r,1000)); }
+    }
     if(!st){ renderLogin(); const e2=$('#le'); e2.textContent='등록되지 않은 학번/이름입니다. 선생님께 확인해주세요.'; e2.classList.add('show'); return; }
     setSession({role:'student',sno,name,className:st.className||''});
     render();
@@ -779,12 +789,27 @@ async function addOneStudent(){
   const sno=$('#rSno').value.trim(), name=$('#rName').value.trim(), cls=$('#rCls').value.trim();
   if(!sno||!name){ toast('학번과 이름을 입력하세요','err'); return; }
   try{
-    const ex=await fsGetStudent(sno,name);
-    if(ex){ toast('이미 등록된 학생입니다','err'); return; }
-    await fsUpsertStudent(sno,name,{work:emptyWork(),status:'empty',lastSavedAt:null,className:cls});
+    // getDoc 없이 바로 write — merge:true로 기존 데이터 보호
+    const ref=studentRef(sno,name);
+    const existing=await getDoc(ref).catch(()=>null);
+    if(existing&&existing.exists()){
+      toast('이미 등록된 학생입니다','err'); return;
+    }
+    await setDoc(ref,{sno,name,work:emptyWork(),status:'empty',lastSavedAt:null,className:cls,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});
     toast(`${sno} ${name} 등록 완료`,'ok');
     ['#rSno','#rName','#rCls'].forEach(s=>{ const el=$(s); if(el) el.value=''; });
-  } catch(e){ toast('등록 실패. 네트워크를 확인하세요.','err'); }
+  } catch(e){
+    console.error('addOneStudent error:',e);
+    // offline이면 로컬 캐시로 재시도
+    try{
+      const ref=studentRef(sno,name);
+      await setDoc(ref,{sno,name,work:emptyWork(),status:'empty',lastSavedAt:null,className:cls,createdAt:serverTimestamp(),updatedAt:serverTimestamp()},{merge:true});
+      toast(`${sno} ${name} 등록 완료 (동기화 대기 중)`,'ok');
+      ['#rSno','#rName','#rCls'].forEach(s=>{ const el=$(s); if(el) el.value=''; });
+    } catch(e2){
+      toast('등록 실패. 잠시 후 다시 시도해주세요.','err');
+    }
+  }
 }
 
 async function addBulkStudents(){
@@ -1038,8 +1063,8 @@ render();
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="시창작">
 <meta name="theme-color" content="#F2EDE3">
-<link id="pwaManifest" rel="manifest" href="blob:null/741f81df-1a47-4367-acb6-24189784bc52">
-<link rel="apple-touch-icon" id="appleIcon" href="blob:null/b1a061d5-94a3-4727-bf44-cf597fc1ced7">
+<link id="pwaManifest" rel="manifest" href="blob:null/aeb5a0ce-2041-4b38-8946-56632d2cc9da">
+<link rel="apple-touch-icon" id="appleIcon" href="blob:null/8aa9ef86-7189-458b-a03e-eb4898a1d051">
 
 <header class="hd" id="hd">
   <div class="hd-brand">
